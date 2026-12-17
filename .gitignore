@@ -1,0 +1,7 @@
+dist/
+build/
+*.class
+ksu_module/touch_cal_cli.dex
+__pycache__/
+*.pyc
+.DS_Store

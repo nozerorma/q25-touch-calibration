@@ -1,0 +1,6 @@
+id=q25_touch_calibration
+name=Q25 Touchscreen Corner Calibration
+version=v1.0.0
+versionCode=1
+author=nozerorma
+description=Zinwa Q25 (Synaptics S2716B / s2716b_ts): Applies Android's native TouchAffineTransformation to fix the systematic rightward/upward digitizer offset in screen edges and upper corners. Zero daemon, zero kernel patch, persists across reboots & OTA updates.
