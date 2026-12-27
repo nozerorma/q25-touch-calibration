@@ -9,16 +9,19 @@ persisting across reboots and OTA / LineageOS updates in /data/system/input-mana
 """
 
 import argparse
+import json
 import math
-import os
+import random
 import re
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
-import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from statistics import median
 
 TARGET_DEVICE = "s2716b_ts"
 STUB_DESCRIPTOR = "Landroid/hardware/input/IInputManager$Stub;"
@@ -277,194 +280,207 @@ def solve_affine(samples, w, h, span_x, span_y):
     by = [ty * span_y / h for (_, ty, _, _) in samples]
     cx = lstsq(A, bx)
     cy = lstsq(A, by)
-    matrix = (cx[0], cx[1], cx[2], cy[0], cy[1], cy[2])
-
-    errs_before = [math.hypot(mx - tx, my - ty) for (tx, ty, mx, my) in samples]
-    errs_after = []
-    for (tx, ty, mx, my), row in zip(samples, A):
-        rx_cal = sum(c * v for c, v in zip(cx, row))
-        ry_cal = sum(c * v for c, v in zip(cy, row))
-        errs_after.append(math.hypot(rx_cal * w / span_x - tx, ry_cal * h / span_y - ty))
-
-    rms_b = math.sqrt(sum(e * e for e in errs_before) / len(errs_before))
-    rms_a = math.sqrt(sum(e * e for e in errs_after) / len(errs_after))
-    return matrix, rms_b, rms_a, errs_before, errs_after
+    return (cx[0], cx[1], cx[2], cy[0], cy[1], cy[2])
 
 
-def generate_grid_png(path, w=720, h=720):
-    buf = bytearray(w * h * 3)
-
-    def set_px(x, y, r, g, b):
-        if 0 <= x < w and 0 <= y < h:
-            idx = (y * w + x) * 3
-            buf[idx], buf[idx + 1], buf[idx + 2] = r, g, b
-
-    for y in range(h):
-        for x in range(w):
-            if x == w // 2 or y == h // 2:
-                set_px(x, y, 60, 60, 60)
-            elif x % 60 == 0 or y % 60 == 0:
-                set_px(x, y, 35, 35, 35)
-    for x in range(w):
-        set_px(x, 0, 0, 255, 0)
-        set_px(x, h - 1, 0, 255, 0)
-    for y in range(h):
-        set_px(0, y, 0, 255, 0)
-        set_px(w - 1, y, 0, 255, 0)
-
-    font = {
-        1: ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
-        2: ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
-        3: ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
-        4: ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
-        5: ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
-        6: ["01110", "10000", "10000", "11110", "10001", "10001", "01110"],
-        7: ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
-        8: ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
-        9: ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
-    }
-    m = 40
-    targets = [
-        (1, m, m, +24, +24),
-        (2, w // 2, m, +24, +24),
-        (3, w - m, m, -44, +24),
-        (4, m, h // 2, +24, -14),
-        (5, w // 2, h // 2, +24, +14),
-        (6, w - m, h // 2, -44, -14),
-        (7, m, h - m, +24, -52),
-        (8, w // 2, h - m, +24, -52),
-        (9, w - m, h - m, -44, -52),
-    ]
-    for num, cx, cy, dox, doy in targets:
-        for dy in range(-20, 21):
-            for dx in range(-20, 21):
-                if 17 * 17 <= dx * dx + dy * dy <= 19 * 19:
-                    set_px(cx + dx, cy + dy, 255, 40, 40)
-        for d in range(-22, 23):
-            set_px(cx + d, cy, 255, 255, 255)
-            set_px(cx, cy + d, 255, 255, 255)
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                set_px(cx + dx, cy + dy, 255, 255, 0)
-        for ry, row in enumerate(font[num]):
-            for rx, ch in enumerate(row):
-                if ch == "1":
-                    for dy in range(4):
-                        for dx in range(4):
-                            set_px(cx + dox + rx * 4 + dx, cy + doy + ry * 4 + dy, 255, 255, 255)
-
-    raw = bytearray()
-    for y in range(h):
-        raw.append(0)
-        raw.extend(buf[y * w * 3 : (y + 1) * w * 3])
-
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n")
-        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)))
-        f.write(chunk(b"IDAT", zlib.compress(bytes(raw), 6)))
-        f.write(chunk(b"IEND", b""))
-    return [(tx, ty) for (_, tx, ty, _, _) in targets]
+# Uneven spacing on purpose: the panel's vertical error repeats about every 104 px, and an even
+# grid could always land on the same part of it.
+TARGETS = [
+    (20, 20), (262, 34), (455, 20), (700, 41),
+    (20, 214), (233, 268), (498, 239), (700, 292),
+    (33, 452), (286, 425), (441, 507), (687, 478),
+    (20, 700), (219, 672), (484, 700), (700, 655),
+]
+PASSES = 3
+PANEL = 720
+MIN_GAIN_PX = 1.0  # smaller gains did not carry over between two sessions of one Q25
+PORT = 8765
 
 
-def run_calibrate(timeout_s=45):
+def error_px(matrix, p, span_x, span_y):
+    """Distance from the target (tx, ty) to the measured point (mx, my) once corrected."""
+    tx, ty, mx, my = p
+    a, b, c, d, e, f = matrix
+    rx, ry = mx * span_x / PANEL, my * span_y / PANEL
+    return math.hypot((a * rx + b * ry + c) * PANEL / span_x - tx, (d * rx + e * ry + f) * PANEL / span_y - ty)
+
+
+def rms(values):
+    return math.sqrt(sum(v * v for v in values) / len(values))
+
+
+def decide(taps, current, span_x, span_y):
+    """Compare no calibration, the preset, the one in use and a new fit.
+
+    Taps are reduced to their median per target. The new fit is scored on targets it did not use,
+    and has to win by MIN_GAIN_PX. Returns (choice, matrix, {option: error in px}).
+    """
+    groups = {}
+    for tx, ty, mx, my in taps:
+        groups.setdefault((tx, ty), []).append((mx, my))
+    pts = [(*t, median(x for x, _ in g), median(y for _, y in g)) for t, g in groups.items()]
+    if len(pts) < 6:
+        raise RuntimeError("Not enough targets")
+
+    def offset(ps):
+        return (1.0, 0.0, sum(p[0] - p[2] for p in ps) / len(ps) * span_x / PANEL,
+                0.0, 1.0, sum(p[1] - p[3] for p in ps) / len(ps) * span_y / PANEL)
+
+    def affine(ps):
+        return solve_affine(ps, PANEL, PANEL, span_x, span_y)
+
+    def held_out(fit):
+        return rms([error_px(fit(pts[:i] + pts[i + 1:]), p, span_x, span_y) for i, p in enumerate(pts)])
+
+    off, aff = held_out(offset), held_out(affine)
+    new_fit, new_px = (affine, aff) if aff < off - MIN_GAIN_PX else (offset, off)
+    known = {"none": IDENTITY, "preset": Q25_PRESET, "current": tuple(current)}
+    scores = {k: rms([error_px(m, p, span_x, span_y) for p in pts]) for k, m in known.items()}
+    best = min(known, key=scores.get)
+    scores["new"] = new_px
+    if new_px < scores[best] - MIN_GAIN_PX:
+        return "new", new_fit(pts), scores
+    return best, known[best], scores
+
+
+PAGE = b"""<!doctype html><meta name=viewport content="width=device-width,user-scalable=no">
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none}
+canvas{position:fixed;inset:0;width:100vw;height:100vh}button{position:fixed;left:25%;top:40%;width:50%;height:20%;font-size:20px}</style>
+<canvas id=c></canvas><button id=b>Start</button><script>
+let c=document.getElementById('c'),g=c.getContext('2d'),px=v=>Math.round(v*devicePixelRatio);
+function draw(s){let W=c.width=px(innerWidth),H=c.height=px(innerHeight);g.fillStyle='#ccc';g.font='24px sans-serif';g.textAlign='center';
+ if(s.done){g.fillText('Done. Results are on the computer.',W/2,H/2);return}
+ let x=s.x,y=s.y;g.fillText(s.i+' / '+s.n+(s.again?'  tap again':''),W/2,y>300&&y<420?H/2-90:H/2);
+ g.strokeStyle='#fff';g.lineWidth=2;g.beginPath();g.moveTo(x-28,y);g.lineTo(x+28,y);g.moveTo(x,y-28);g.lineTo(x,y+28);g.stroke();
+ g.fillStyle='#fd0';g.beginPath();g.arc(x,y,5,0,7);g.fill()}
+async function loop(){let v=-1;for(;;){try{let s=await(await fetch('/next')).json();if(s.v!=v){v=s.v;draw(s)}if(s.done)return}catch(e){}
+ await new Promise(r=>setTimeout(r,60))}}
+document.getElementById('b').onclick=async e=>{e.target.remove();try{await document.documentElement.requestFullscreen()}catch(_){}
+ await new Promise(r=>setTimeout(r,1500));await fetch('/start?'+px(innerWidth)+'x'+px(innerHeight));loop()}
+</script>"""
+
+
+class Session:
+    """Walks through the targets, in a new random order on each pass, as raw touches come in."""
+
+    def __init__(self, span_x, span_y):
+        self.span = span_x, span_y
+        self.order = [t for _ in range(PASSES) for t in random.sample(TARGETS, len(TARGETS))]
+        self.taps, self.again, self.started, self.size, self.version = [], False, False, None, 0
+
+    @property
+    def done(self):
+        return len(self.taps) == len(self.order)
+
+    def state(self):
+        if self.done:
+            return {"v": self.version, "done": True}
+        x, y = self.order[len(self.taps)]
+        return {"v": self.version, "x": x, "y": y, "i": len(self.taps) + 1, "n": len(self.order), "again": self.again}
+
+    def touch(self, path):
+        """path: [(time, raw x, raw y)] of one finished touch."""
+        if not self.started or self.done or not path:
+            return
+        tx, ty = self.order[len(self.taps)]
+        pts = [(x * PANEL / self.span[0], y * PANEL / self.span[1]) for _, x, y in path]
+        mx, my = median(x for x, _ in pts), median(y for _, y in pts)
+        self.again = (path[-1][0] - path[0][0] > 1.5 or math.hypot(mx - tx, my - ty) > 100
+                      or any(math.dist(p, pts[0]) > 40 for p in pts))
+        if not self.again:
+            self.taps.append((tx, ty, mx, my))
+        self.version += 1
+
+
+def read_touches(stream, session):
+    x = y = None
+    down, path = False, []
+    for line in stream:
+        m = re.match(r"\[\s*([\d.]+)\]\s+(\S+)\s+(\S+)\s+(\S+)", line.strip())
+        if not m:
+            continue
+        code, val = m[3], m[4]
+        if code == "ABS_MT_POSITION_X":
+            x = int(val, 16)
+        elif code == "ABS_MT_POSITION_Y":
+            y = int(val, 16)
+        elif code == "BTN_TOUCH":
+            if val == "UP" and down:
+                session.touch(path)
+            down, path = val == "DOWN", []
+        elif code == "SYN_REPORT" and down and x is not None and y is not None:
+            path.append((float(m[1]), x, y))
+
+
+def run_calibrate():
     info = parse_dumpsys_input(adb_shell("dumpsys input"))
     if not info:
         raise RuntimeError(f"Device '{TARGET_DEVICE}' not found")
-    tx_code = resolve_tx_code()
-    prev_affine = info["affine"]
-    span_x = float(info["raw_max_x"] + 1)
-    span_y = float(info["raw_max_y"] + 1)
-
-    wm_out = adb_shell("wm size")
-    m_sz = re.search(r"(\d+)x(\d+)", wm_out)
-    w, h = (int(m_sz.group(1)), int(m_sz.group(2))) if m_sz else (720, 720)
-
-    ev_line = adb_shell(
-        "awk '/N: Name=\"s2716b_ts\"/{f=1} f && /H: Handlers=/{print $0; exit}' /proc/bus/input/devices"
-    )
-    m_ev = re.search(r"(event\d+)", ev_line)
+    span_x, span_y = info["raw_max_x"] + 1.0, info["raw_max_y"] + 1.0
+    m_ev = re.search(r"\d+: " + TARGET_DEVICE + r"\b.*?Path: (/dev/input/event\d+)", adb_shell("dumpsys input"), re.S)
     if not m_ev:
-        raise RuntimeError("Could not locate /dev/input/event* for s2716b_ts")
-    ev_path = f"/dev/input/{m_ev.group(1)}"
+        raise RuntimeError(f"Could not locate the input node of {TARGET_DEVICE}")
 
-    with tempfile.NamedTemporaryFile(suffix=".png") as tf:
-        targets = generate_grid_png(tf.name, w, h)
-        adb("push", tf.name, "/sdcard/Download/q25_cal_grid.png")
+    session = Session(span_x, span_y)
 
-    adb_shell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/q25_cal_grid.png")
-    time.sleep(1.0)
-    q = adb_shell("content query --uri content://media/external/images/media --projection _id --where \"_display_name='q25_cal_grid.png'\"")
-    m_id = re.search(r"_id=(\d+)", q)
-    if m_id:
-        adb_shell(
-            f"am start -a android.intent.action.VIEW -d content://media/external/images/media/{m_id.group(1)} -t image/png -p org.lineageos.glimpse"
-        )
-        time.sleep(1.2)
-        adb_shell(f"input tap {w // 2} {h // 2}")
-        time.sleep(0.4)
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body, kind = PAGE, "text/html"
+            if self.path.startswith("/start"):
+                session.size, session.started = self.path.split("?")[1], True
+                body = b"{}"
+            elif self.path == "/next":
+                body, kind = json.dumps(session.state()).encode(), "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.end_headers()
+            self.wfile.write(body)
 
-    print("Resetting live calibration to identity for raw measurement...")
-    apply_matrix(IDENTITY, descriptor=info["descriptor"], tx_code=tx_code)
+        def log_message(self, *a):
+            pass
 
-    print(f"\nTap each yellow target 1 through 9 cleanly (recording {timeout_s}s on {ev_path})...")
-    proc = subprocess.Popen(
-        ["adb", "shell", f"timeout {timeout_s} getevent -lt {ev_path}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    taps = []
-    cur = None
-    cx = cy = None
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
+    # getevent reads the digitizer upstream of Android's matrix, so the active calibration can stay on.
+    events = subprocess.Popen(["adb", "shell", "-tt", f"getevent -lt {m_ev[1]}"], stdout=subprocess.PIPE, text=True)
+    threading.Thread(target=read_touches, args=(events.stdout, session), daemon=True).start()
     try:
-        for line in proc.stdout:
-            m = re.match(r"^\[\s*([\d.]+)\]\s+\S+\s+(\S+)\s+(\S+)", line.strip())
-            if not m:
-                continue
-            _, code, val = float(m.group(1)), m.group(2), m.group(3)
-            if code == "ABS_MT_POSITION_X":
-                cx = int(val, 16)
-            elif code == "ABS_MT_POSITION_Y":
-                cy = int(val, 16)
-            elif code == "BTN_TOUCH" and val == "DOWN":
-                cur = []
-            elif code == "BTN_TOUCH" and val == "UP":
-                if cur:
-                    taps.append(cur[-1])
-                    print(f"  Captured tap {len(taps)}/9 -> raw=({cur[-1][0]}, {cur[-1][1]})")
-                    if len(taps) >= 9:
-                        proc.terminate()
-                        break
-                cur = None
-            elif code == "SYN_REPORT" and cur is not None and cx is not None and cy is not None:
-                cur.append((cx, cy))
-        proc.wait(timeout=5)
-    except Exception:
-        proc.kill()
-        apply_matrix(prev_affine, descriptor=info["descriptor"], tx_code=tx_code)
-        raise
+        adb_shell(f"am start -a android.intent.action.VIEW -d http://localhost:{PORT}/")
+        print(f"Unlock the phone, press Start in its browser and tap the {len(session.order)} yellow dots. Ctrl+C cancels.")
+        while not session.done:
+            if events.poll() is not None:
+                raise RuntimeError("The connection with the phone was lost")
+            time.sleep(0.2)
+        time.sleep(1)  # let the page show that it is over
+    finally:
+        events.kill()
+        adb("reverse", "--remove", f"tcp:{PORT}", check=False)
+        server.shutdown()
+    if session.size != f"{PANEL}x{PANEL}":
+        raise RuntimeError(f"The page was not full screen ({session.size}); targets were misplaced. Nothing was changed.")
 
-    if len(taps) != 9:
-        apply_matrix(prev_affine, descriptor=info["descriptor"], tx_code=tx_code)
-        raise RuntimeError(f"Expected 9 taps, captured {len(taps)}; restored previous calibration.")
-
-    samples = [
-        (tx, ty, rx * w / span_x, ry * h / span_y)
-        for (tx, ty), (rx, ry) in zip(targets, taps)
-    ]
-    matrix, rms_b, rms_a, eb, ea = solve_affine(samples, w, h, span_x, span_y)
-
-    print("\n=== 9-Point Calibration Result ===")
-    for i, ((tx, ty, mx, my), b, a) in enumerate(zip(samples, eb, ea), 1):
-        print(f"  #{i} target=({tx:3d},{ty:3d}) meas=({mx:5.1f},{my:5.1f}) err_before={b:4.1f}px -> err_after={a:4.1f}px")
-    print(f"RMS error: {rms_b:.2f} px -> {rms_a:.2f} px")
-    print(f"Matrix:    {', '.join(f'{v:.6f}' for v in matrix)}")
-
-    apply_matrix(matrix, descriptor=info["descriptor"], tx_code=tx_code)
-    print("Applied live! (To use in KernelSU module, copy these values to calibration.conf.)")
+    choice, matrix, scores = decide(session.taps, info["affine"], span_x, span_y)
+    print("\nAverage error (the new fit is scored on targets it did not use):")
+    for k in ("new", "preset", "current", "none"):
+        print(f"  {k:8s}{scores[k]:5.1f} px{'  <- best' if k == choice else ''}")
+    if choice != "new":
+        print(f"The new calibration does not win by {MIN_GAIN_PX:g} px or more, so it is not worth keeping.")
+    if choice == "current":
+        print("The calibration in use stays.")
+        return
+    print("\nFor the module's calibration.conf:")
+    for name, v in zip(("X_SCALE", "X_YMIX", "X_OFFSET", "Y_XMIX", "Y_SCALE", "Y_OFFSET"), matrix):
+        print(f"{name}={v:.6g}")
+    live = None
+    try:
+        live = apply_matrix(matrix, descriptor=info["descriptor"])
+    except RuntimeError as e:
+        print(f"\n{e}")
+    if live and all(abs(a - b) < (0.5 if i in (2, 5) else 0.01) for i, (a, b) in enumerate(zip(live["affine"], matrix))):
+        print("\nApplied.")
+    else:
+        print("\nNot applied: this needs root (adb root). Without it, copy the values above to calibration.conf.")
 
 
 def print_status():
@@ -489,7 +505,7 @@ def main():
     g.add_argument("--preset", action="store_true", help="Apply measured Q25 S2716B preset calibration live")
     g.add_argument("--reset", action="store_true", help="Reset calibration to identity (stock uncalibrated)")
     g.add_argument("--apply", nargs=6, type=float, metavar=("XS", "XYM", "XO", "YXM", "YS", "YO"), help="Apply custom 6 affine floats live")
-    g.add_argument("--calibrate", action="store_true", help="Run interactive 9-point calibration wizard over ADB")
+    g.add_argument("--calibrate", action="store_true", help="Measure the panel (16 targets x 3 taps) and apply the best calibration")
     args = p.parse_args()
 
     if args.status:

@@ -1,6 +1,6 @@
 # Zinwa Q25 Touchscreen Corner Calibration Fix
 
-Fixes missed and shifted touches in the screen edges and upper corners of the **Zinwa Q25** (`s2716b_ts` / Synaptics S2716B) using Android's native `TouchAffineTransformation` (`IInputManager.setTouchCalibrationForInputDevice`).
+Reduces shifted touches, mainly at the screen edges, of the **Zinwa Q25** (`s2716b_ts` / Synaptics S2716B) using Android's native `TouchAffineTransformation` (`IInputManager.setTouchCalibrationForInputDevice`).
 
 - **Instant live apply** — no reboot required
 - **Zero daemon & zero kernel patches** — no background service, no Xposed/LSPosed hook, no custom `.ko`
@@ -45,6 +45,24 @@ y_raw' = -0.00250 * x_raw + 0.99698 * y_raw + 22.55
 - **Error before calibration**: ~14–20 px systematic corner/edge shift (up to `21.9 px` / `1.89 mm` on mid/edge targets)
 - **Residual RMS error after calibration**: **`7.71 px` (`0.66 mm`)**, max residual **`10.51 px`**
 
+These figures come from nine single taps and are optimistic, because the error is measured on the same taps used for the fit. See the next section.
+
+### What it can and cannot correct (measured 2026-12-27)
+
+201 taps on one Q25 (one finger, two sessions, LineageOS 24), read with `getevent` before Android applies any matrix. Data in [`tests/q25_touch_taps.csv`](tests/q25_touch_taps.csv).
+
+| Calibration | Average error (RMS) |
+|---|---|
+| None | 19.5 px |
+| A custom matrix from the old 9-tap wizard | 18.7 px |
+| **Preset** | **16.2 px** |
+
+- About 11 px of that is the scatter of the finger itself.
+- **The error is not affine.** Vertically it follows a wave of about 9 px that repeats roughly every 104 px (720/7; the controller reports 7 TX electrodes). Android only accepts an affine matrix, so no calibration here can remove it. The sampling cannot fully rule out a shorter period (52 or 26 px).
+- At the left edge touches land 20 to 24 px too far right.
+- Matrices fitted to one session looked better than the preset on that session and did worse on the other. That is why v1.1.0 keeps the same preset, and why the wizard asks a new calibration to win by at least 1 px on targets it was not fitted to.
+- Other Q25 units have not been measured.
+
 ---
 
 ## Installation Options
@@ -52,10 +70,10 @@ y_raw' = -0.00250 * x_raw + 0.99698 * y_raw + 22.55
 ### Option 1: Q25 Toolbox (Recommended)
 Built directly into **Q25 Toolbox** under **System → Fixes → Touchscreen corner calibration**:
 - One-tap toggle for the built-in **Q25 Preset**
-- Fullscreen **9-point calibration wizard** (`Calibrate (9 points)`) with live green crosshair verification
+- Fullscreen **calibration wizard** (from v5.0.1: 16 targets, three taps each) that compares the result with the preset, with live green crosshair verification
 
 ### Option 2: KernelSU / Magisk Module
-1. Download `q25-touch-calibration-v1.0.0.zip` from [Releases](https://github.com/nozerorma/q25-touch-calibration/releases) (or build with `./scripts/build_ksu_module.sh`).
+1. Download `q25-touch-calibration-v1.1.0.zip` from [Releases](https://github.com/nozerorma/q25-touch-calibration/releases) (or build with `./scripts/build_ksu_module.sh`).
 2. Flash in **KernelSU / KernelSU Next / APatch / Magisk**.
    - Applies immediately if flashed while booted; also ensures calibration on every boot via `service.sh`.
    - Tap the module **Action** button in KernelSU Manager to toggle live between calibrated and stock identity.
@@ -63,7 +81,7 @@ Built directly into **Q25 Toolbox** under **System → Fixes → Touchscreen cor
    - Uninstalling the module cleanly restores stock identity.
 
 ### Option 3: Standalone ADB Python CLI
-Requires Python 3 and `adb` (with root or shell access depending on ROM):
+Requires Python 3 and `adb`. Measuring needs no root; applying does (`adb root`). Without it the script prints the values for `calibration.conf`. With several devices connected, set `ANDROID_SERIAL`.
 
 ```bash
 # Inspect device descriptor, Binder transaction ID, and live matrix
@@ -72,7 +90,7 @@ python3 scripts/calibrate_q25_adb.py --status
 # Apply the Q25 S2716B preset live
 python3 scripts/calibrate_q25_adb.py --preset
 
-# Run the interactive 9-point ADB calibration wizard
+# Measure in the phone's browser (16 targets x 3 taps) and apply the best calibration
 python3 scripts/calibrate_q25_adb.py --calibrate
 
 # Revert to stock uncalibrated identity
@@ -81,10 +99,16 @@ python3 scripts/calibrate_q25_adb.py --reset
 
 ---
 
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
 ## Building the KernelSU Module Zip
 
 ```bash
 ./scripts/build_ksu_module.sh
 ```
 
-Compiles `ksu_module/src/TouchCalCli.java` into `ksu_module/touch_cal_cli.dex` using `javac` + Android SDK `d8` (so Binder transaction IDs are resolved dynamically from `/system/framework/framework.jar` across Android 12–17+) and packages `dist/q25-touch-calibration-v1.0.0.zip`.
+Compiles `ksu_module/src/TouchCalCli.java` into `ksu_module/touch_cal_cli.dex` using `javac` + Android SDK `d8` (so Binder transaction IDs are resolved dynamically from `/system/framework/framework.jar` across Android 12–17+) and packages `dist/q25-touch-calibration-v1.1.0.zip`.
